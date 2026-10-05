@@ -357,7 +357,7 @@ a{color:inherit;text-decoration:none;}
   <div class="section">
     <div class="sec-label">Scores</div>
     <div id="games-wrap"></div>
-   <!-- <button class="btn btn-ghost mt-8" style="font-size:13px;padding:10px;" id="btn-add-game" onclick="APP.addGame()">+ Add Game</button> -->
+    <button class="btn btn-ghost mt-8" style="font-size:13px;padding:10px;" id="btn-add-game" onclick="APP.addGame()">+ Add Game</button>
   </div>
 
   <div class="section">
@@ -765,6 +765,41 @@ async function bootApp() {
   }
 
   navigate('home');
+
+  // Daily backup — runs silently once per day on first app open
+  runDailyBackup().catch(e => console.warn('Backup failed:', e));
+}
+
+// ══ DAILY BACKUP ══════════════════════════════════════════
+async function runDailyBackup() {
+  const todayKey = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD
+  const backupFlagKey = 'shuttle_last_backup_' + session.squadId;
+  const lastBackup = localStorage.getItem(backupFlagKey);
+  if (lastBackup === todayKey) return; // already backed up today
+
+  // Fetch all matches
+  const matchSnap = await getDocs(collection(db, 'squads', session.squadId, 'matches'));
+  const matches = matchSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+  // Fetch all members
+  const memberSnap = await getDocs(collection(db, 'squads', session.squadId, 'members'));
+  const allMembers = memberSnap.docs.map(d => d.data());
+
+  // Store snapshot in backups subcollection
+  await setDoc(doc(db, 'squads', session.squadId, 'backups', todayKey), {
+    date: todayKey,
+    backedUpAt: serverTimestamp(),
+    backedUpBy: session.playerId,
+    matchCount: matches.length,
+    memberCount: allMembers.length,
+    matches,
+    members: allMembers,
+    squadName: squad.name
+  });
+
+  // Mark done in localStorage so it doesn't run again today
+  localStorage.setItem(backupFlagKey, todayKey);
+  console.log('Daily backup completed for', todayKey);
 }
 
 // ══ HOME / LEADERBOARD ════════════════════════════════════
@@ -793,61 +828,155 @@ function computeStats() {
   const stats = {};
   members.forEach(m => {
     stats[m.id] = { id: m.id, name: m.name, played:0, won:0, lost:0,
-                    gamesWon:0, gamesLost:0, streak:0, maxStreak:0,
-                    results:[] };
+                    gamesWon:0, gamesLost:0,
+                    winStreak:0, maxWinStreak:0,
+                    dayStreak:0, maxDayStreak:0,
+                    uniqueDays:0, playedDates:[] };
   });
   const sorted = [...allMatches].sort((a,b) => {
     const da = a.playedAt?.toDate ? a.playedAt.toDate() : new Date(a.playedAt||0);
     const db2= b.playedAt?.toDate ? b.playedAt.toDate() : new Date(b.playedAt||0);
     return da - db2;
   });
+  // Collect all unique squad play dates (days where anyone played)
+  const squadDatesSet = new Set();
   sorted.forEach(m => {
+    const d = m.playedAt?.toDate ? m.playedAt.toDate() : new Date(m.playedAt||0);
+    squadDatesSet.add(d.toLocaleDateString('en-CA'));
+  });
+  const totalSquadDays = squadDatesSet.size;
+
+  sorted.forEach(m => {
+    const mDate = m.playedAt?.toDate ? m.playedAt.toDate() : new Date(m.playedAt||0);
+    const dateKey = mDate.toLocaleDateString('en-CA');
     const all = [...(m.teamA||[]), ...(m.teamB||[])];
     all.forEach(pid => {
       if (!stats[pid]) return;
       const inA = (m.teamA||[]).includes(pid);
       const won = inA ? m.winner==='A' : m.winner==='B';
       stats[pid].played++;
-      if (won) { stats[pid].won++; stats[pid].streak++; stats[pid].maxStreak=Math.max(stats[pid].maxStreak,stats[pid].streak); }
-      else { stats[pid].lost++; stats[pid].streak=0; }
+      if (won) { stats[pid].won++; stats[pid].winStreak++; stats[pid].maxWinStreak=Math.max(stats[pid].maxWinStreak,stats[pid].winStreak); }
+      else { stats[pid].lost++; stats[pid].winStreak=0; }
       stats[pid].gamesWon  += inA ? (m.winsA||0) : (m.winsB||0);
       stats[pid].gamesLost += inA ? (m.winsB||0) : (m.winsA||0);
+      if (!stats[pid].playedDates.includes(dateKey)) stats[pid].playedDates.push(dateKey);
     });
   });
+
+  // Compute day streaks
+  const today = new Date();
+  const todayKey = today.toLocaleDateString('en-CA');
+  const yest = new Date(today); yest.setDate(yest.getDate()-1);
+  const yestKey = yest.toLocaleDateString('en-CA');
+
+  Object.values(stats).forEach(s => {
+    s.uniqueDays = s.playedDates.length;
+    s.dayPct = totalSquadDays > 0 ? Math.round(s.uniqueDays / totalSquadDays * 100) : 0;
+    s.totalSquadDays = totalSquadDays;
+    s.totalMatches = allMatches.length;
+    if (!s.playedDates.length) return;
+    const dates = [...s.playedDates].sort().reverse();
+    // Current streak
+    let current = 0;
+    const anchor = dates[0] === todayKey ? todayKey : (dates[0] === yestKey ? yestKey : null);
+    if (anchor) {
+      const base = new Date(anchor);
+      for (let i = 0; i < dates.length; i++) {
+        const dk = new Date(base); dk.setDate(base.getDate() - i);
+        const dkStr = dk.toLocaleDateString('en-CA');
+        if (dates.includes(dkStr)) current++; else break;
+      }
+    }
+    s.dayStreak = current;
+    // Best streak
+    const asc = [...dates].reverse();
+    let best = 1, run = 1;
+    for (let i = 1; i < asc.length; i++) {
+      const diff = (new Date(asc[i]) - new Date(asc[i-1])) / 86400000;
+      if (diff === 1) { run++; best = Math.max(best, run); } else run = 1;
+    }
+    s.maxDayStreak = asc.length > 0 ? best : 0;
+  });
+
+  // Attach squad-level totals for leaderboard header
+  stats.__squadTotals = { totalMatches: allMatches.length, totalSquadDays };
   return stats;
 }
 
+let lbTab = 'active';
+
 function renderLeaderboard() {
-  const stats = computeStats();
-  const list  = Object.values(stats).sort((a,b) => {
-    const pctA = a.played ? a.won/a.played : 0;
-    const pctB = b.played ? b.won/b.played : 0;
-    return pctB - pctA || b.played - a.played;
-  });
+  const statsObj = computeStats();
+  const totals = statsObj.__squadTotals || { totalMatches: allMatches.length, totalSquadDays: 0 };
+  const list = Object.values(statsObj).filter(s => s.id);
   const el = $('leaderboard-list');
   if (!list.length) { el.innerHTML = '<div class="empty"><div class="empty-icon">🏸</div><div class="empty-title">No players yet</div></div>'; return; }
 
   const medals = ['🥇','🥈','🥉'];
-  const rankCls = ['gold','silver','bronze'];
-  el.innerHTML = list.map((s,i) => {
-    const pct = s.played ? Math.round(s.won/s.played*100) : 0;
+  const sorted = [...list].sort((a,b) => {
+    if (lbTab === 'active') return b.played - a.played || b.uniqueDays - a.uniqueDays;
+    const pA = a.played ? a.won/a.played : 0;
+    const pB = b.played ? b.won/b.played : 0;
+    return pB - pA || b.won - a.won || b.played - a.played;
+  });
+
+  const activeBtn = `background:var(--navy-700);color:var(--white);border:1px solid var(--border);`;
+  const inactiveBtn = `background:transparent;color:var(--slate);border:none;`;
+  const toggleHtml = `<div style="display:flex;align-items:center;justify-content:space-between;padding:0 20px 10px;">
+    <span style="font-size:11px;color:var(--slate);">${lbTab==='active'?'⚡ consecutive days played':'🔥 consecutive wins'}</span>
+    <div style="display:flex;background:var(--navy-800);border:1px solid var(--border);border-radius:var(--r-sm);padding:3px;gap:3px;">
+      <button onclick="APP.switchLbTab('active')" style="font-size:11px;font-weight:600;padding:5px 10px;border-radius:6px;cursor:pointer;${lbTab==='active'?activeBtn:inactiveBtn}">Most active</button>
+      <button onclick="APP.switchLbTab('wins')" style="font-size:11px;font-weight:600;padding:5px 10px;border-radius:6px;cursor:pointer;${lbTab==='wins'?activeBtn:inactiveBtn}">Most wins</button>
+    </div>
+  </div>`;
+
+  const headerHtml = lbTab === 'active'
+    ? `<div style="display:flex;justify-content:flex-end;padding:4px 20px 8px;border-bottom:1px solid var(--border);">
+        <span class="mono" style="font-size:12px;color:var(--slate);">${totals.totalMatches} matches · ${totals.totalSquadDays} days</span>
+       </div>` : '';
+
+  const rows = sorted.map((s,i) => {
     const mem = members.find(m=>m.id===s.id);
     const dname = mem ? displayName(mem) : s.name;
-    const streakBadge = s.streak >= 2 ? `<span class="streak-badge">🔥${s.streak}</span>` : '';
-    return `<div class="lb-row" onclick="APP.openPlayerStats('${s.id}')">
-      <div class="lb-rank ${rankCls[i]||''}">${medals[i]||i+1}</div>
-      <div class="avatar av-sm">${initials(s.name)}</div>
-      <div class="lb-info">
-        <div class="lb-name">${dname}${streakBadge}</div>
-        <div class="lb-meta">${s.won}W · ${s.lost}L${s.maxStreak>=3?' · Best: 🔥'+s.maxStreak:''}</div>
-      </div>
-      <div class="lb-stat">
-        <div class="lb-pct">${pct}%</div>
-        <div class="lb-played">${s.played} played</div>
-      </div>
-    </div>`;
+    const rankCl = i < 3 ? ['gold','silver','bronze'][i] : '';
+    if (lbTab === 'active') {
+      const badge = s.dayStreak >= 2 ? `<span class="streak-badge">⚡${s.dayStreak}</span>` : '';
+      return `<div class="lb-row" onclick="APP.openPlayerStats('${s.id}')">
+        <div class="lb-rank ${rankCl}">${medals[i]||i+1}</div>
+        <div class="avatar av-sm">${initials(s.name)}</div>
+        <div class="lb-info">
+          <div class="lb-name">${dname}${badge}</div>
+          <div class="lb-meta">${s.uniqueDays} days · ${s.dayPct}%</div>
+        </div>
+        <div class="lb-stat">
+          <div class="lb-pct" style="color:var(--white);">${s.played}</div>
+          <div class="lb-played">matches</div>
+        </div>
+      </div>`;
+    } else {
+      const pct = s.played ? Math.round(s.won/s.played*100) : 0;
+      const pctColor = pct>=60?'var(--green)':pct>=40?'var(--amber)':'var(--red)';
+      const winBadge = s.winStreak >= 2 ? `<span class="streak-badge" style="background:rgba(239,68,68,.12);color:var(--red);">🔥${s.winStreak}</span>` : '';
+      const dayInfo = s.dayStreak >= 2 ? ` · ⚡${s.dayStreak}` : '';
+      return `<div class="lb-row" onclick="APP.openPlayerStats('${s.id}')">
+        <div class="lb-rank ${rankCl}">${medals[i]||i+1}</div>
+        <div class="avatar av-sm">${initials(s.name)}</div>
+        <div class="lb-info">
+          <div class="lb-name">${dname}${winBadge}</div>
+          <div class="lb-meta">${s.played} played${dayInfo}</div>
+        </div>
+        <div class="lb-stat">
+          <div class="lb-pct" style="color:${pctColor};">${pct}%</div>
+          <div class="lb-played">win rate</div>
+        </div>
+      </div>`;
+    }
   }).join('');
+
+  el.innerHTML = toggleHtml + headerHtml + rows;
 }
+
+function switchLbTab(tab) { lbTab = tab; renderLeaderboard(); }
 
 // ══ INVITE LINK ═══════════════════════════════════════════
 function copyInviteLink() {
@@ -859,14 +988,38 @@ function copyInviteLink() {
 
 // ══ LOG MATCH ════════════════════════════════════════════
 function initLog() {
-  teamA = []; teamB = []; games = [{ a:'', b:'' }];
-  renderTeam('A'); renderTeam('B'); renderGames(); updateWinner();
+  games = [{ a:'', b:'' }];
   const now = new Date();
   now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
   const nowStr = now.toISOString().slice(0,16);
   $('log-datetime').value = nowStr;
   $('log-datetime').max = nowStr;
   $('log-duration').value = '';
+
+  // Default to doubles
+  $('log-type').value = 'doubles';
+
+  // Auto-populate from last doubles match
+  const lastDoubles = [...allMatches]
+    .sort((a,b) => {
+      const da = a.playedAt?.toDate ? a.playedAt.toDate() : new Date(a.playedAt||0);
+      const db2= b.playedAt?.toDate ? b.playedAt.toDate() : new Date(b.playedAt||0);
+      return db2 - da;
+    })
+    .find(m => m.matchType === 'doubles');
+
+  if (lastDoubles && lastDoubles.teamA?.length === 2 && lastDoubles.teamB?.length === 2) {
+    // Verify all players still active in squad
+    const activeIds = members.filter(m => m.active !== false).map(m => m.id);
+    const aValid = lastDoubles.teamA.every(id => activeIds.includes(id));
+    const bValid = lastDoubles.teamB.every(id => activeIds.includes(id));
+    teamA = aValid ? [...lastDoubles.teamA] : [];
+    teamB = bValid ? [...lastDoubles.teamB] : [];
+  } else {
+    teamA = []; teamB = [];
+  }
+
+  renderTeam('A'); renderTeam('B'); renderGames(); updateWinner();
 }
 
 function onMatchTypeChange() {
@@ -1170,9 +1323,10 @@ async function loadPlayers() {
     const isMe=m.id===session.playerId;
     const canRemove=session.isAdmin&&!isMe;
     const ctxMenu = canRemove ? "event.preventDefault();APP.removePlayer('" + m.id + "','" + m.name.replace(/'/g,"\\'") + "')" : "event.preventDefault();";
+    // Stats already shown in subtitle row — only show bin icon for removable players, nothing for self
     const rightCol = canRemove
       ? '<button onclick="event.stopPropagation();APP.removePlayer(\'' + m.id + '\',\'' + m.name.replace(/'/g,"\\'") + '\')" style="color:var(--red);font-size:20px;padding:8px;flex-shrink:0;line-height:1;" title="Remove player">🗑</button>'
-      : '<div class="player-row-stat" style="text-align:right;"><div style="font-size:16px;font-weight:600;color:var(--green);">' + pct + '%</div><div style="font-size:11px;color:var(--slate);">' + s.played + 'P · ' + participation + '%</div></div>';
+      : '';
     return `<div class="player-row" onclick="APP.openPlayerStats('${m.id}')" oncontextmenu="${ctxMenu}" style="cursor:pointer;">
       <div class="avatar av-md">${initials(m.name)}</div>
       <div class="player-row-info">
@@ -1244,7 +1398,8 @@ function openPlayerStats(id) {
       <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>
       <div class="bar-wrap"><div class="bar-lbl"><span>Game Win Rate</span><span>${s.gamesWon}/${s.gamesWon+s.gamesLost}</span></div>
       <div class="bar-track"><div class="bar-fill" style="width:${gpct}%"></div></div></div>
-      ${s.maxStreak>=2?`<div style="margin-top:8px;" class="text-slate">🔥 Best streak: ${s.maxStreak} · Current: ${s.streak}</div>`:''}
+      ${(s.dayStreak>=1||s.maxDayStreak>=1)?`<div style="margin-top:8px;" class="text-slate">⚡ Day streak: ${s.dayStreak} current · ${s.maxDayStreak} best</div>`:''}
+      ${s.maxWinStreak>=2?`<div style="margin-top:4px;" class="text-slate">🔥 Best win streak: ${s.maxWinStreak}</div>`:''}
     </div>
     ${h2hRows?`<div class="card"><div class="sec-label" style="margin-bottom:12px;">Head-to-Head</div>${h2hRows}</div>`:''}`;
   openModal('modal-player-stats');
@@ -1401,16 +1556,31 @@ async function exportMatches() {
   const snap=await getDocs(query(collection(db,'squads',session.squadId,'matches'),orderBy('playedAt','desc')));
   const ms=snap.docs.map(d=>d.data());
   if(!ms.length){toast('No matches to export');return;}
-  const hdr=['Date','Type','Duration','Team A','Team B','G1','G2','G3','Games A','Games B','Winner'];
+  // Helper: resolve player ID to name
+  const pName = id => { const m=members.find(x=>x.id===id); return m?m.name:id; };
+  const hdr=['Date','Type','Duration (min)',
+    'TeamA_P1','TeamA_P2','TeamB_P1','TeamB_P2',
+    'G1','G2','G3',
+    'Games_A','Games_B','TeamA_Won','Winner'];
   const rows=ms.map(m=>{
     const d=m.playedAt?.toDate?m.playedAt.toDate():new Date(m.playedAt||0);
     const g=m.games||[];
-    return[d.toLocaleString('en-IN'),m.matchType,m.duration||'',
-      playerNames(m.teamA),playerNames(m.teamB),
-      g[0]?`${g[0].a}-${g[0].b}`:'',g[1]?`${g[1].a}-${g[1].b}`:'',g[2]?`${g[2].a}-${g[2].b}`:'',
-      m.winsA,m.winsB,m.winner==='A'?playerNames(m.teamA):playerNames(m.teamB)];
+    const a0=pName(m.teamA?.[0]||''), a1=pName(m.teamA?.[1]||'');
+    const b0=pName(m.teamB?.[0]||''), b1=pName(m.teamB?.[1]||'');
+    const teamAWon = m.winner==='A';
+    return[
+      d.toLocaleString('en-IN'), m.matchType, m.duration||'',
+      a0, m.matchType==='doubles'?a1:'',
+      b0, m.matchType==='doubles'?b1:'',
+      g[0]?`${g[0].a}-${g[0].b}`:'',
+      g[1]?`${g[1].a}-${g[1].b}`:'',
+      g[2]?`${g[2].a}-${g[2].b}`:'',
+      m.winsA??'', m.winsB??'',
+      teamAWon?'TRUE':'FALSE',
+      teamAWon?(a0+(a1?' & '+a1:'')):(b0+(b1?' & '+b1:''))
+    ];
   });
-  downloadCSV(`shuttle_matches_${new Date().toISOString().slice(0,10)}.csv`,[hdr,...rows]);
+  downloadCSV('shuttle_matches_'+new Date().toISOString().slice(0,10)+'.csv',[hdr,...rows]);
   toast('Matches exported');
 }
 
@@ -1448,12 +1618,13 @@ async function generateFlyer() {
       if(won) todayStats[pid].won++;
     });
   });
-    const playersToday = Object.values(todayStats).filter(s => s.played > 0);
-    playersToday.forEach(s => { s.winPct = s.played ? s.won / s.played : 0; });
-    playersToday.sort((a, b) => b.winPct - a.winPct || b.won - a.won || b.played - a.played);
-    const topPct = playersToday[0]?.winPct;
-    const topPlayers = playersToday.filter(s => s.winPct === topPct && s.won === playersToday[0].won);
-    const top = topPlayers.length > 0 ? { ...topPlayers[0], name: topPlayers.map(s => s.name).join(' & ') } : null;
+  const playersToday = Object.values(todayStats).filter(s => s.played > 0);
+  playersToday.forEach(s => { s.winPct = s.played ? s.won/s.played : 0; });
+  playersToday.sort((a,b) => b.winPct-a.winPct || b.won-a.won || b.played-a.played);
+  const topWinPct = playersToday[0]?.winPct;
+  const topWon    = playersToday[0]?.won;
+  const topPlayers = playersToday.filter(s => s.won > 0 && s.winPct === topWinPct && s.won === topWon);
+  const top = topPlayers.length > 0 ? { ...topPlayers[0], name: topPlayers.map(s=>s.name).join(' & ') } : null;
 
   const canvas=$('flyer-canvas');
   const W=400, H=600;
@@ -1624,7 +1795,8 @@ window.APP = {
   closeModal,
   deleteMatch,
   openSwitchSquad, switchSession, switchToSquad,
-  searchGlobalPlayers, fillPlayerFromGlobal
+  searchGlobalPlayers, fillPlayerFromGlobal,
+  switchLbTab
 };
 
 })();
