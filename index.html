@@ -509,11 +509,21 @@ a{color:inherit;text-decoration:none;}
     <div class="modal-title">Switch Squad</div>
     <div id="my-squads-list" style="margin-bottom:16px;"></div>
     <div class="divider"></div>
-    <div class="field"><label>Join Another Squad</label>
+    <div class="divider"></div>
+    <div class="sec-label" style="margin-bottom:10px;">Join Existing Squad</div>
+    <div class="field"><label>Squad Code</label>
       <input type="text" id="switch-code" placeholder="Enter 6-char code" maxlength="6" style="text-transform:uppercase;letter-spacing:.2em;font-size:18px;text-align:center;font-family:'DM Mono',monospace;" oninput="this.value=this.value.toUpperCase()"/>
     </div>
     <div class="field"><label>Your Name (in that squad)</label><input type="text" id="switch-name" placeholder="Your name"/></div>
     <button class="btn btn-primary" onclick="APP.switchToSquad()">Join & Switch</button>
+    <div class="divider"></div>
+    <div class="sec-label" style="margin-bottom:10px;">Create New Squad</div>
+    <div class="squad-name-preview" id="new-squad-name-preview-wrap">
+      <span class="squad-name-text" id="new-squad-name-preview">Net Ninjas</span>
+      <button class="btn btn-ghost btn-sm" onclick="APP.rerollNewSquadName()">🎲 Reroll</button>
+    </div>
+    <div class="field" style="margin-top:8px;"><input type="text" id="new-squad-name-input" placeholder="Or type your own name..." oninput="APP.onNewSquadNameInput(this.value)"/></div>
+    <button class="btn btn-ghost" onclick="APP.createNewSquadFromModal()">+ Create New Squad</button>
     <button class="btn btn-ghost mt-8" onclick="APP.closeModal('modal-switch-squad')">Cancel</button>
   </div>
 </div>
@@ -908,7 +918,10 @@ let lbTab = 'active';
 function renderLeaderboard() {
   const statsObj = computeStats();
   const totals = statsObj.__squadTotals || { totalMatches: allMatches.length, totalSquadDays: 0 };
-  const list = Object.values(statsObj).filter(s => s.id);
+  // Exclude guests (added by someone else, never joined themselves)
+  // Guests have addedBy field; real members joined via squad code and have no addedBy
+  const joinedMemberIds = new Set(members.filter(m => !m.addedBy).map(m => m.id));
+  const list = Object.values(statsObj).filter(s => s.id && joinedMemberIds.has(s.id));
   const el = $('leaderboard-list');
   if (!list.length) { el.innerHTML = '<div class="empty"><div class="empty-icon">🏸</div><div class="empty-title">No players yet</div></div>'; return; }
 
@@ -1354,11 +1367,10 @@ async function removePlayer(id, name) {
 function openPlayerStats(id) {
   const m=members.find(x=>x.id===id); if(!m) return;
   const stats=computeStats();
-  const s=stats[id]||{played:0,won:0,lost:0,gamesWon:0,gamesLost:0,streak:0,maxStreak:0};
+  const s=stats[id]||{played:0,won:0,lost:0,gamesWon:0,gamesLost:0,dayStreak:0,maxDayStreak:0,winStreak:0,maxWinStreak:0};
   const pct=s.played?Math.round(s.won/s.played*100):0;
-  const gpct=(s.gamesWon+s.gamesLost)?Math.round(s.gamesWon/(s.gamesWon+s.gamesLost)*100):0;
 
-  // Head to head
+  // Head to head vs opponents
   const h2h={};
   allMatches.forEach(match=>{
     const inA=(match.teamA||[]).includes(id);
@@ -1381,6 +1393,51 @@ function openPlayerStats(id) {
     <div class="bar-track"><div class="bar-fill ${r.w<r.l?'red':''}" style="width:${wp}%"></div></div></div>`;
   }).join('');
 
+  // Partnership stats (doubles only, min 2 matches together)
+  const partnerMap={};
+  allMatches.forEach(match=>{
+    if(match.matchType!=='doubles') return;
+    const inA=(match.teamA||[]).includes(id);
+    const inB=(match.teamB||[]).includes(id);
+    if(!inA&&!inB) return;
+    const myTeam=inA?match.teamA:match.teamB;
+    const won=inA?match.winner==='A':match.winner==='B';
+    myTeam.forEach(pid=>{
+      if(pid===id) return;
+      if(!partnerMap[pid]) partnerMap[pid]={w:0,total:0};
+      partnerMap[pid].total++;
+      if(won) partnerMap[pid].w++;
+    });
+  });
+
+  const partnerships=Object.entries(partnerMap)
+    .filter(([,v])=>v.total>=2)
+    .map(([pid,v])=>{
+      const partner=members.find(x=>x.id===pid);
+      return {name:partner?displayName(partner):pid, pct:Math.round(v.w/v.total*100), total:v.total, w:v.w};
+    })
+    .sort((a,b)=>b.pct-a.pct);
+
+  const bestPartner  = partnerships.length>0 ? partnerships[0] : null;
+  const worstPartner = partnerships.length>1 ? partnerships[partnerships.length-1] : null;
+
+  const partnerHtml = (bestPartner||worstPartner) ? `
+    <div class="card" style="margin-bottom:16px;">
+      <div class="sec-label" style="margin-bottom:12px;">Partnership (Doubles)</div>
+      ${bestPartner?`<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;${worstPartner?'border-bottom:1px solid var(--border);':''}">
+        <div><div style="font-size:12px;color:var(--slate);margin-bottom:2px;">🤝 Best partner</div>
+        <div style="font-size:15px;font-weight:600;">${bestPartner.name}</div>
+        <div style="font-size:12px;color:var(--slate);">${bestPartner.w}W · ${bestPartner.total} together</div></div>
+        <div style="font-family:'DM Mono',monospace;font-size:22px;font-weight:500;color:var(--green);">${bestPartner.pct}%</div>
+      </div>`:''}
+      ${worstPartner?`<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;">
+        <div><div style="font-size:12px;color:var(--slate);margin-bottom:2px;">📉 Worst partner</div>
+        <div style="font-size:15px;font-weight:600;">${worstPartner.name}</div>
+        <div style="font-size:12px;color:var(--slate);">${worstPartner.w}W · ${worstPartner.total} together</div></div>
+        <div style="font-family:'DM Mono',monospace;font-size:22px;font-weight:500;color:var(--red);">${worstPartner.pct}%</div>
+      </div>`:''}
+    </div>` : '';
+
   $('modal-player-stats-content').innerHTML=`
     <div style="display:flex;align-items:center;gap:14px;margin-bottom:20px;">
       <div class="avatar av-lg">${initials(m.name)}</div>
@@ -1396,11 +1453,10 @@ function openPlayerStats(id) {
       <div class="sec-label" style="margin-bottom:12px;">Performance</div>
       <div class="bar-wrap"><div class="bar-lbl"><span>Match Win Rate</span><span>${s.won}/${s.played}</span></div>
       <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>
-      <div class="bar-wrap"><div class="bar-lbl"><span>Game Win Rate</span><span>${s.gamesWon}/${s.gamesWon+s.gamesLost}</span></div>
-      <div class="bar-track"><div class="bar-fill" style="width:${gpct}%"></div></div></div>
       ${(s.dayStreak>=1||s.maxDayStreak>=1)?`<div style="margin-top:8px;" class="text-slate">⚡ Day streak: ${s.dayStreak} current · ${s.maxDayStreak} best</div>`:''}
       ${s.maxWinStreak>=2?`<div style="margin-top:4px;" class="text-slate">🔥 Best win streak: ${s.maxWinStreak}</div>`:''}
     </div>
+    ${partnerHtml}
     ${h2hRows?`<div class="card"><div class="sec-label" style="margin-bottom:12px;">Head-to-Head</div>${h2hRows}</div>`:''}`;
   openModal('modal-player-stats');
 }
@@ -1452,6 +1508,11 @@ function openSwitchSquad() {
   }
   $('switch-code').value = '';
   $('switch-name').value = session.playerName || '';
+  // Initialise new squad name generator
+  const rndName = SQUAD_NAMES[Math.floor(Math.random() * SQUAD_NAMES.length)];
+  newSquadNameDraft = rndName;
+  $('new-squad-name-preview').textContent = rndName;
+  $('new-squad-name-input').value = '';
   openModal('modal-switch-squad');
 }
 
@@ -1496,6 +1557,57 @@ async function switchToSquad() {
     await bootApp();
     toast(`Switched to ${squadSnap.data().name}! 🏸`);
   } catch(e) { console.error(e); toast('Failed to switch'); }
+}
+
+// ── CREATE NEW SQUAD FROM MODAL ───────────────────────────
+let newSquadNameDraft = '';
+
+function rerollNewSquadName() {
+  const name = SQUAD_NAMES[Math.floor(Math.random() * SQUAD_NAMES.length)];
+  newSquadNameDraft = name;
+  $('new-squad-name-preview').textContent = name;
+  $('new-squad-name-input').value = '';
+}
+
+function onNewSquadNameInput(val) {
+  newSquadNameDraft = val || $('new-squad-name-preview').textContent;
+}
+
+async function createNewSquadFromModal() {
+  const squadName = (newSquadNameDraft.trim() || $('new-squad-name-preview').textContent).trim();
+  if (!squadName) { toast('Enter a squad name'); return; }
+
+  const code = genCode();
+  const phone = session.playerPhone;
+  const name  = session.playerName;
+  const playerId = 'p_' + phone;
+
+  try {
+    // Create new squad
+    await setDoc(doc(db, 'squads', code), {
+      name: squadName, code, adminPhone: phone,
+      createdAt: serverTimestamp()
+    });
+    // Add self as admin member
+    await setDoc(doc(db, 'squads', code, 'members', playerId), {
+      id: playerId, name, phone, isAdmin: true,
+      active: true, joinedAt: serverTimestamp()
+    });
+
+    const newSess = { squadId: code, squadCode: code, playerId,
+                      playerPhone: phone, playerName: name,
+                      isAdmin: true, squadName };
+
+    // Add to multi-squad list
+    const mySquads = JSON.parse(localStorage.getItem('shuttle_my_squads') || '[]');
+    mySquads.push(newSess);
+    localStorage.setItem('shuttle_my_squads', JSON.stringify(mySquads));
+
+    await saveSession(newSess);
+    closeModal('modal-switch-squad');
+    await bootApp();
+    toast(squadName + ' created! 🏸 Code: ' + code);
+  } catch(e) { console.error(e); toast('Failed to create squad'); }
 }
 
 function leaveSquad() {
@@ -1796,7 +1908,8 @@ window.APP = {
   deleteMatch,
   openSwitchSquad, switchSession, switchToSquad,
   searchGlobalPlayers, fillPlayerFromGlobal,
-  switchLbTab
+  switchLbTab,
+  rerollNewSquadName, onNewSquadNameInput, createNewSquadFromModal
 };
 
 })();
