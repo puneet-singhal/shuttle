@@ -918,10 +918,9 @@ let lbTab = 'active';
 function renderLeaderboard() {
   const statsObj = computeStats();
   const totals = statsObj.__squadTotals || { totalMatches: allMatches.length, totalSquadDays: 0 };
-  // Exclude guests (added by someone else, never joined themselves)
-  // Guests have addedBy field; real members joined via squad code and have no addedBy
-  const joinedMemberIds = new Set(members.filter(m => !m.addedBy).map(m => m.id));
-  const list = Object.values(statsObj).filter(s => s.id && joinedMemberIds.has(s.id));
+  // Exclude placeholder guest player (phone 9999999999) from leaderboard
+  const guestIds = new Set(members.filter(m => m.phone === '9999999999').map(m => m.id));
+  const list = Object.values(statsObj).filter(s => s.id && !guestIds.has(s.id));
   const el = $('leaderboard-list');
   if (!list.length) { el.innerHTML = '<div class="empty"><div class="empty-icon">🏸</div><div class="empty-title">No players yet</div></div>'; return; }
 
@@ -1471,7 +1470,8 @@ function loadProfile() {
   $('prof-squad-info').innerHTML=`
     <div style="font-size:16px;font-weight:700;">${squad?.name}</div>
     <div class="mono text-slate" style="margin-top:3px;">Code: ${session.squadCode}</div>
-    ${session.isAdmin?`<button class="btn btn-ghost mt-12" onclick="APP.openSquadSettings()" style="font-size:13px;padding:10px;">⚙️ Squad Settings</button>`:''}`;
+    ${session.isAdmin?`<button class="btn btn-ghost mt-12" onclick="APP.openSquadSettings()" style="font-size:13px;padding:10px;">⚙️ Squad Settings</button>`:''}
+    <button class="btn btn-ghost mt-8" onclick="APP.openSwitchSquad()" style="font-size:13px;padding:10px;">🔀 Switch / Create Squad</button>`;
 }
 
 async function updateName() {
